@@ -163,33 +163,56 @@ const fmt = (x) => x.toLocaleString('fr-FR', { maximumFractionDigits: x < 100 ? 
 const fileBase = () => (TITLE || 'modele').normalize('NFC').replace(/[^\p{L}\p{N} ._-]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'modele';
 
 function refresh() {
+  welded = null;
   scaled = scaledMesh();
   const bb = bbox(scaled.verts);
   scaled.bb = bb;
   $('dx').textContent = fmt(bb.size[0]); $('dy').textContent = fmt(bb.size[1]); $('dz').textContent = fmt(bb.size[2]);
   refreshMesh();
 }
-let brep = null, brepVerts = null, timer = null;
+let brep = null, brepVerts = null, timer = null, welded = null, edgeLines = null;
+
+// Calcule le B-rep pour une tolérance donnée (soudure mise en cache)
+function computeBrep(tol) {
+  if (!welded) welded = weld(scaled.verts, scaled.tris, 0.01); // sommets quasi confondus (modèles compressés)
+  let { verts: v, tris: t } = welded;
+  let distTol = tol;
+  if ($('simpl').checked) {
+    const cell = Math.max(...scaled.bb.size) / +$('res').value;
+    ({ verts: v, tris: t } = simplify(v, t, cell));
+    distTol = Math.max(tol, cell * 0.05);
+  }
+  return buildBrep(v, t, { merge: $('merge').checked, distTol, angleDeg: Math.min(8, 3 + 1.5 * tol) });
+}
+
+// Aperçu : arêtes des faces STEP dessinées sur le modèle
+function showEdges() {
+  if (edgeLines) { scene.remove(edgeLines); edgeLines.geometry.dispose(); edgeLines = null; }
+  if (!brep || !$('showEdges').checked) return;
+  const s = parseFloat($('scale').value) || 1000, V = brep.verts, pts = [], seen = new Set();
+  for (const b of brep.bodies) for (const f of b.faces) for (const l of [f.outer, ...f.holes]) l.forEach((a, i) => {
+    const c = l[(i + 1) % l.length], k = a < c ? a + ',' + c : c + ',' + a;
+    if (seen.has(k)) return; seen.add(k);
+    pts.push(V[3 * a] / s, V[3 * a + 1] / s, V[3 * a + 2] / s, V[3 * c] / s, V[3 * c + 1] / s, V[3 * c + 2] / s);
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  edgeLines = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x0f172a, transparent: true, opacity: 0.75 }));
+  scene.add(edgeLines);
+}
+
 function refreshMesh() {
   clearTimeout(timer);
   $('res').disabled = !$('simpl').checked;
-  $('tol').disabled = !$('merge').checked;
+  $('tol').disabled = $('btnAuto').disabled = !$('merge').checked;
   $('tolVal').textContent = (+$('tol').value).toLocaleString('fr-FR') + ' mm' + (+$('tol').value > 2 ? ' ⚠' : '');
   $('resVal').textContent = $('simpl').checked ? $('res').value : '';
   $('meshInfo').textContent = 'Calcul…';
   $('btnMesh').disabled = true;
   timer = setTimeout(() => {
-    // Soudure des sommets quasi confondus (0,01 mm) : indispensable sur les modèles compressés
-    let { verts: v, tris: t } = weld(scaled.verts, scaled.tris, 0.01);
-    const tol = +$('tol').value;
-    let distTol = tol;
-    if ($('simpl').checked) {
-      const cell = Math.max(...scaled.bb.size) / +$('res').value;
-      ({ verts: v, tris: t } = simplify(v, t, cell));
-      distTol = Math.max(tol, cell * 0.05);
-    }
-    brep = buildBrep(v, t, { merge: $('merge').checked, distTol, angleDeg: Math.min(8, 3 + 1.5 * tol) });
+    brep = computeBrep(+$('tol').value);
     brepVerts = brep.verts;
+    showEdges();
     const st = brep.stats;
     const edges = brep.bodies.reduce((n, b) => n + b.faces.reduce((m, f) => m + f.outer.length + f.holes.reduce((k, h) => k + h.length, 0), 0), 0);
     const mo = ((edges * 330 + st.faces * 260) / 1048576).toFixed(1);
@@ -199,6 +222,27 @@ function refreshMesh() {
       (st.faces > 15000 ? ' – lourd pour SolidWorks : coche « Simplifier »' : '');
     $('btnMesh').disabled = false;
   }, 120);
+}
+
+// Réglage auto : plus petite tolérance qui atteint presque le gain obtenu à 2 mm (limite sûre)
+const AUTO_STEPS = [0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+async function autoTune() {
+  const btn = $('btnAuto'); btn.disabled = true;
+  const res = [];
+  for (const t of AUTO_STEPS) {
+    btn.textContent = `Test ${t.toLocaleString('fr-FR')} mm…`;
+    await new Promise((r) => setTimeout(r, 10));
+    res.push({ t, faces: computeBrep(t).stats.faces });
+  }
+  const first = res[0].faces, best = res[res.length - 1].faces;
+  const target = best + (first - best) * 0.05; // 95 % du gain maximal
+  const pick = res.find((r) => r.faces <= target) || res[res.length - 1];
+  const max = Math.max(...res.map((r) => r.faces));
+  $('autoRes').innerHTML = res.map((r) => `<div class="bar${r === pick ? ' pick' : ''}"><span>${r.t.toLocaleString('fr-FR')} mm</span><i style="width:${(100 * r.faces / max).toFixed(0)}%"></i><b>${r.faces.toLocaleString('fr-FR')}</b></div>`).join('')
+    + `<p>Réglage retenu : <b>${pick.t.toLocaleString('fr-FR')} mm</b>. Au-delà, le gain est faible et la forme s'éloigne du modèle.</p>`;
+  $('tol').value = pick.t;
+  btn.textContent = 'Réglage auto'; btn.disabled = false;
+  refreshMesh();
 }
 
 function download(text, name) {
@@ -226,7 +270,7 @@ async function load() {
   const gltf = await loader.parseAsync(data, resourcePath);
 
   const root = gltf.scene || gltf.scenes[0];
-  const mat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.7, metalness: 0.05, side: THREE.DoubleSide });
+  const mat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.7, metalness: 0.05, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
   root.traverse((o) => { if (o.isMesh) { o.material = mat; if (!o.geometry.attributes.normal) o.geometry.computeVertexNormals(); } });
   scene.add(root);
 
@@ -251,6 +295,8 @@ async function load() {
 $('scale').oninput = () => base && refresh();
 for (const id of ['res', 'merge', 'simpl', 'tol']) $(id).oninput = () => base && refreshMesh();
 $('showBox').onchange = (e) => { if (boxHelper) boxHelper.visible = e.target.checked; };
+$('showEdges').onchange = showEdges;
+$('btnAuto').onclick = autoTune;
 $('btnBox').onclick = () => {
   const b = boxMesh(scaled.bb);
   download(writeStep(b.verts, b.faces, { name: fileBase() + ' boite', solid: true }), fileBase() + ' - boite.step');
