@@ -1,8 +1,9 @@
 ﻿# Grab3D — met à jour l'extension depuis GitHub (https://github.com/ahauss51-hash/grab3d)
 $ErrorActionPreference = 'Stop'
 $dest = $PSScriptRoot
-$zip  = Join-Path $env:TEMP 'grab3d-main.zip'
-$tmp  = Join-Path $env:TEMP 'grab3d-maj'
+$temp = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName  # chemin long (évite AHAUSS~1)
+$zip  = Join-Path $temp 'grab3d-main.zip'
+$tmp  = Join-Path $temp 'grab3d-maj'
 try {
   Write-Host 'Téléchargement de la dernière version de Grab3D…'
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
