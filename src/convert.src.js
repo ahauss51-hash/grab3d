@@ -173,19 +173,22 @@ let brep = null, brepVerts = null, timer = null;
 function refreshMesh() {
   clearTimeout(timer);
   $('res').disabled = !$('simpl').checked;
+  $('tol').disabled = !$('merge').checked;
+  $('tolVal').textContent = (+$('tol').value).toLocaleString('fr-FR') + ' mm' + (+$('tol').value > 2 ? ' ⚠' : '');
   $('resVal').textContent = $('simpl').checked ? $('res').value : '';
   $('meshInfo').textContent = 'Calcul…';
   $('btnMesh').disabled = true;
   timer = setTimeout(() => {
     // Soudure des sommets quasi confondus (0,01 mm) : indispensable sur les modèles compressés
     let { verts: v, tris: t } = weld(scaled.verts, scaled.tris, 0.01);
-    let distTol = null;
+    const tol = +$('tol').value;
+    let distTol = tol;
     if ($('simpl').checked) {
       const cell = Math.max(...scaled.bb.size) / +$('res').value;
       ({ verts: v, tris: t } = simplify(v, t, cell));
-      distTol = cell * 0.05;
+      distTol = Math.max(tol, cell * 0.05);
     }
-    brep = buildBrep(v, t, { merge: $('merge').checked, distTol });
+    brep = buildBrep(v, t, { merge: $('merge').checked, distTol, angleDeg: Math.min(8, 3 + 1.5 * tol) });
     brepVerts = brep.verts;
     const st = brep.stats;
     const edges = brep.bodies.reduce((n, b) => n + b.faces.reduce((m, f) => m + f.outer.length + f.holes.reduce((k, h) => k + h.length, 0), 0), 0);
@@ -246,7 +249,7 @@ async function load() {
 }
 
 $('scale').oninput = () => base && refresh();
-for (const id of ['res', 'merge', 'simpl']) $(id).oninput = () => base && refreshMesh();
+for (const id of ['res', 'merge', 'simpl', 'tol']) $(id).oninput = () => base && refreshMesh();
 $('showBox').onchange = (e) => { if (boxHelper) boxHelper.visible = e.target.checked; };
 $('btnBox').onclick = () => {
   const b = boxMesh(scaled.bb);
