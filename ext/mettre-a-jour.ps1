@@ -7,7 +7,7 @@ try {
   Write-Host 'Téléchargement de la dernière version de Grab3D…'
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
   Invoke-WebRequest 'https://github.com/ahauss51-hash/grab3d/archive/refs/heads/main.zip' -OutFile $zip -UseBasicParsing
-  if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+  if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
   Expand-Archive $zip $tmp -Force
   $src = Join-Path $tmp 'grab3d-main\ext'
   if (-not (Test-Path (Join-Path $src 'manifest.json'))) { throw "Archive inattendue : dossier ext introuvable." }
@@ -23,5 +23,7 @@ try {
   Write-Host ''
   Write-Host "Erreur : $($_.Exception.Message)" -ForegroundColor Red
 } finally {
-  Remove-Item $zip, $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  foreach ($p in @($zip, $tmp)) {
+    try { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop } } catch { }
+  }
 }
