@@ -23,6 +23,7 @@
   section p { margin: 0; font-size: 12px; color: var(--muted); }
   button { background: var(--blue); color: #fff; border: 0; border-radius: 8px; padding: 9px 12px; font: inherit; font-weight: 600; cursor: pointer; }
   button:disabled { background: #94a3b8; cursor: default; }
+  button.light { background: #e2e8f0; color: #0f172a; font-weight: 500; }
   label { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
   input[type=range] { flex: 1; }
   input[type=number] { width: 90px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; font: inherit; }
@@ -64,6 +65,7 @@
   </section>
 
   <label><input type="checkbox" id="showBox" checked> Afficher la boîte englobante</label>
+  <button id="btnGlb" class="light" disabled>Télécharger le fichier 3D d'origine (GLB)</button>
 </aside>
 <script src="lib/draco/draco_wasm_wrapper.js"></script>
 <script src="convert.js"></script>

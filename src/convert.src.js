@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
-import { simplify, cleanTris, bbox, boxMesh, writeStep, buildBrep } from './step.js';
+import { simplify, cleanTris, bbox, boxMesh, writeStep, buildBrep, weld } from './step.js';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -151,6 +151,7 @@ function extract(root) {
 
 // ---------- Logique principale ----------
 let base = null; // maillage en mètres (unités glTF)
+let originalBuf = null;
 let scaled = null;
 
 function scaledMesh() {
@@ -176,14 +177,16 @@ function refreshMesh() {
   $('meshInfo').textContent = 'Calcul…';
   $('btnMesh').disabled = true;
   timer = setTimeout(() => {
-    let v = scaled.verts, t = scaled.tris, distTol = 0.05;
+    // Soudure des sommets quasi confondus (0,01 mm) : indispensable sur les modèles compressés
+    let { verts: v, tris: t } = weld(scaled.verts, scaled.tris, 0.01);
+    let distTol = null;
     if ($('simpl').checked) {
       const cell = Math.max(...scaled.bb.size) / +$('res').value;
       ({ verts: v, tris: t } = simplify(v, t, cell));
       distTol = cell * 0.05;
     }
     brep = buildBrep(v, t, { merge: $('merge').checked, distTol });
-    brepVerts = v;
+    brepVerts = brep.verts;
     const st = brep.stats;
     const edges = brep.bodies.reduce((n, b) => n + b.faces.reduce((m, f) => m + f.outer.length + f.holes.reduce((k, h) => k + h.length, 0), 0), 0);
     const mo = ((edges * 330 + st.faces * 260) / 1048576).toFixed(1);
@@ -212,6 +215,7 @@ async function load() {
   const res = await fetch(SRC);
   if (!res.ok) throw new Error(`Téléchargement impossible (HTTP ${res.status}).`);
   const buf = await res.arrayBuffer();
+  originalBuf = buf;
   const loader = new GLTFLoader().setDRACOLoader(mainThreadDraco).setMeshoptDecoder(MeshoptDecoder);
   const resourcePath = SRC.slice(0, SRC.split('?')[0].lastIndexOf('/') + 1);
   const glb = stripGlb(buf);
@@ -237,6 +241,7 @@ async function load() {
   refresh();
   $('status').remove();
   $('btnBox').disabled = false;
+  $('btnGlb').disabled = false;
   window.__grab3d = { ready: true, tris: base.tris.length / 3 };
 }
 
@@ -246,6 +251,13 @@ $('showBox').onchange = (e) => { if (boxHelper) boxHelper.visible = e.target.che
 $('btnBox').onclick = () => {
   const b = boxMesh(scaled.bb);
   download(writeStep(b.verts, b.faces, { name: fileBase() + ' boite', solid: true }), fileBase() + ' - boite.step');
+};
+$('btnGlb').onclick = () => {
+  const ext = /\.gltf(\?|$)/i.test(SRC) ? 'gltf' : 'glb';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([originalBuf]));
+  a.download = fileBase() + '.' + ext;
+  document.body.append(a); a.click(); a.remove();
 };
 $('btnMesh').onclick = () => {
   const btn = $('btnMesh'); btn.disabled = true; btn.textContent = 'Génération…';

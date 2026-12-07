@@ -116,8 +116,9 @@ export function writeStep(verts, faces, { name = 'modele', solid = false } = {})
   const writeFace = (fc) => {
     const outer = Array.isArray(fc) ? fc : fc.outer;
     const holes = Array.isArray(fc) ? [] : (fc.holes || []);
-    const n = norm(newell(verts, outer));
-    if (!n) return null;
+    const nw = norm(newell(verts, outer));
+    if (!nw) return null;
+    const n = fc.plane?.n && (fc.plane.n[0] * nw[0] + fc.plane.n[1] * nw[1] + fc.plane.n[2] * nw[2]) > 0 ? fc.plane.n : nw;
     const p0 = P(outer[0]), p1 = P(outer[1]);
     let r = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
     const dot = r[0] * n[0] + r[1] * n[1] + r[2] * n[2];
@@ -183,21 +184,52 @@ export function writeStep(verts, faces, { name = 'modele', solid = false } = {})
 /** Convertit une liste plate de triangles en polygones pour writeStep. */
 export const trisToFaces = (tris) => { const out = []; for (let i = 0; i < tris.length; i += 3) out.push([tris[i], tris[i + 1], tris[i + 2]]); return out; };
 
+/** Soude les sommets distants de moins de `tol` (mm). Retourne { verts, tris }. */
+export function weld(verts, tris, tol) {
+  const n = verts.length / 3, inv = 1 / tol;
+  const grid = new Map(), out = [], remap = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    const x = verts[3 * i], y = verts[3 * i + 1], z = verts[3 * i + 2];
+    const gx = Math.floor(x * inv), gy = Math.floor(y * inv), gz = Math.floor(z * inv);
+    let found = -1;
+    for (let dx = -1; dx <= 1 && found < 0; dx++) for (let dy = -1; dy <= 1 && found < 0; dy++) for (let dz = -1; dz <= 1 && found < 0; dz++) {
+      const l = grid.get((gx + dx) + ',' + (gy + dy) + ',' + (gz + dz));
+      if (l) for (const j of l) { if (Math.hypot(out[3 * j] - x, out[3 * j + 1] - y, out[3 * j + 2] - z) <= tol) { found = j; break; } }
+    }
+    if (found < 0) {
+      found = out.length / 3; out.push(x, y, z);
+      const k = gx + ',' + gy + ',' + gz; const l = grid.get(k); l ? l.push(found) : grid.set(k, [found]);
+    }
+    remap[i] = found;
+  }
+  const V = Float64Array.from(out);
+  return { verts: V, tris: cleanTris(V, tris, remap) };
+}
+
 /**
  * Transforme un maillage triangulé en B-rep à faces planes :
  *  1. réoriente les triangles de façon cohérente (corrige les faces retournées) ;
- *  2. sépare les corps (composantes connexes), détecte les corps fermés (→ solides, normales vers l'extérieur) ;
- *  3. fusionne les triangles adjacents coplanaires en une seule face (avec trous éventuels) ;
- *  4. supprime les sommets alignés sur les arêtes partagées par exactement deux faces.
- * Retourne { bodies: [{ faces: [{ outer, holes }], closed }], stats }.
+ *  2. sépare les corps (composantes connexes) ; corps fermés → solides (normales vers l'extérieur),
+ *     corps ouverts → normales tournées vers l'extérieur du corps (majorité) ;
+ *  3. fusionne les triangles adjacents quasi coplanaires (plan ajusté au fil de la croissance) ;
+ *  4. recale les sommets exactement sur les plans fusionnés (intersection des plans) ;
+ *  5. supprime les sommets alignés sur les arêtes partagées par exactement deux faces.
+ * distTol : écart maximal au plan (mm). Par défaut : 0,01 % de la diagonale, au moins 0,05 mm.
+ * Retourne { verts, bodies: [{ faces: [{ outer, holes, plane? }], closed }], stats }.
  */
-export function buildBrep(verts, tris, { merge = true, angleDeg = 0.5, distTol = 0.05, lineTol = 0.01 } = {}) {
+export function buildBrep(verts0, tris, { merge = true, angleDeg = 3, distTol = null, lineTol = null } = {}) {
+  const bb = bbox(verts0);
+  const diag = Math.hypot(...bb.size) || 1;
+  distTol = distTol ?? Math.max(0.05, diag * 1e-4);
+  lineTol = lineTol ?? distTol / 2;
+  const verts = Float64Array.from(verts0);
   const nT = tris.length / 3;
   const T = new Array(nT);
   for (let i = 0; i < nT; i++) T[i] = [tris[3 * i], tris[3 * i + 1], tris[3 * i + 2]];
   const P = (i) => [verts[3 * i], verts[3 * i + 1], verts[3 * i + 2]];
   const ek = (a, b) => (a < b ? a + ',' + b : b + ',' + a);
   const hasDir = (t, a, b) => (t[0] === a && t[1] === b) || (t[1] === a && t[2] === b) || (t[2] === a && t[0] === b);
+  const flip = (i) => { const u = T[i]; T[i] = [u[0], u[2], u[1]]; };
 
   const edgeTris = new Map();
   T.forEach((t, i) => { for (let k = 0; k < 3; k++) { const key = ek(t[k], t[(k + 1) % 3]); const l = edgeTris.get(key); l ? l.push(i) : edgeTris.set(key, [i]); } });
@@ -217,34 +249,41 @@ export function buildBrep(verts, tris, { merge = true, angleDeg = 0.5, distTol =
         const l = edgeTris.get(ek(a, b));
         if (l.length !== 2) { closed = false; continue; }
         const j = l[0] === i ? l[1] : l[0];
-        if (comp[j] < 0) {
-          if (hasDir(T[j], a, b)) { const u = T[j]; T[j] = [u[0], u[2], u[1]]; }
-          comp[j] = c; members.push(j);
-        } else if (hasDir(T[j], a, b)) closed = false; // incohérence (surface non orientable)
+        if (comp[j] < 0) { if (hasDir(T[j], a, b)) flip(j); comp[j] = c; members.push(j); }
+        else if (hasDir(T[j], a, b)) closed = false;
       }
     }
-    if (closed) {
-      let vol = 0;
-      for (const i of members) {
-        const [a, b, cc] = T[i].map(P);
-        vol += a[0] * (b[1] * cc[2] - b[2] * cc[1]) - a[1] * (b[0] * cc[2] - b[2] * cc[0]) + a[2] * (b[0] * cc[1] - b[1] * cc[0]);
-      }
-      if (vol < 0) for (const i of members) { const u = T[i]; T[i] = [u[0], u[2], u[1]]; }
+    // Orientation globale : volume signé (fermé) ou normales vers l'extérieur du corps (ouvert)
+    let cx = 0, cy = 0, cz = 0, cn = 0;
+    for (const i of members) for (const v of T[i]) { cx += verts[3 * v]; cy += verts[3 * v + 1]; cz += verts[3 * v + 2]; cn++; }
+    cx /= cn; cy /= cn; cz /= cn;
+    let score = 0;
+    for (const i of members) {
+      const [a, b, cc] = T[i].map(P);
+      const n = [(b[1] - a[1]) * (cc[2] - a[2]) - (b[2] - a[2]) * (cc[1] - a[1]), (b[2] - a[2]) * (cc[0] - a[0]) - (b[0] - a[0]) * (cc[2] - a[2]), (b[0] - a[0]) * (cc[1] - a[1]) - (b[1] - a[1]) * (cc[0] - a[0])];
+      const m = [(a[0] + b[0] + cc[0]) / 3 - cx, (a[1] + b[1] + cc[1]) / 3 - cy, (a[2] + b[2] + cc[2]) / 3 - cz];
+      score += n[0] * m[0] + n[1] * m[1] + n[2] * m[2];
     }
+    if (score < 0) for (const i of members) flip(i);
     comps.push({ members, closed });
   }
 
-  // 3. Fusion des triangles coplanaires
-  const nrm = T.map((t) => norm(newell(verts, t)));
+  // 3. Fusion des triangles quasi coplanaires, plan ajusté (moyenne pondérée par l'aire)
+  const tn = T.map((t) => newell(verts, t)); // normale × 2·aire
   const cosTol = merge ? Math.cos((angleDeg * Math.PI) / 180) : 2;
   const region = new Int32Array(nT).fill(-1);
   const regions = [];
   for (let s = 0; s < nT; s++) {
     if (region[s] >= 0) continue;
-    const r = regions.length, n0 = nrm[s], p0 = P(T[s][0]);
-    const d0 = n0[0] * p0[0] + n0[1] * p0[1] + n0[2] * p0[2];
-    const members = [s];
+    const r = regions.length, members = [s];
     region[s] = r;
+    const N = tn[s].slice(), C = [0, 0, 0]; let A = 0;
+    const addTri = (i) => {
+      const w = Math.hypot(...tn[i]); const ps = T[i].map(P);
+      for (let k = 0; k < 3; k++) C[k] += (w * (ps[0][k] + ps[1][k] + ps[2][k])) / 3;
+      A += w;
+    };
+    addTri(s);
     for (let q = 0; q < members.length; q++) {
       const t = T[members[q]];
       for (let k = 0; k < 3; k++) {
@@ -252,19 +291,23 @@ export function buildBrep(verts, tris, { merge = true, angleDeg = 0.5, distTol =
         if (l.length !== 2) continue;
         for (const j of l) {
           if (region[j] >= 0 || comp[j] !== comp[s]) continue;
-          const nj = nrm[j];
-          if (nj[0] * n0[0] + nj[1] * n0[1] + nj[2] * n0[2] < cosTol) continue;
-          if (!T[j].every((v) => { const p = P(v); return Math.abs(n0[0] * p[0] + n0[1] * p[1] + n0[2] * p[2] - d0) < distTol; })) continue;
+          const nR = norm(N), nj = norm(tn[j]);
+          if (!nR || !nj || nj[0] * nR[0] + nj[1] * nR[1] + nj[2] * nR[2] < cosTol) continue;
+          const pR = [C[0] / A, C[1] / A, C[2] / A];
+          if (!T[j].every((v) => { const p = P(v); return Math.abs(nR[0] * (p[0] - pR[0]) + nR[1] * (p[1] - pR[1]) + nR[2] * (p[2] - pR[2])) < distTol; })) continue;
           region[j] = r; members.push(j);
+          for (let m = 0; m < 3; m++) N[m] += tn[j][m];
+          addTri(j);
         }
       }
     }
-    regions.push({ members, comp: comp[s] });
+    regions.push({ members, comp: comp[s], n: norm(N), p: [C[0] / A, C[1] / A, C[2] / A], area: A });
   }
 
   // Contours de chaque région
-  const faceLoops = []; // { comp, loops: [[...]] }
+  const faceLoops = []; // { comp, loops, plane? }
   for (const reg of regions) {
+    if (!reg.n) continue;
     const de = new Set();
     for (const i of reg.members) { const t = T[i]; for (let k = 0; k < 3; k++) de.add(t[k] + '>' + t[(k + 1) % 3]); }
     const next = new Map();
@@ -287,11 +330,28 @@ export function buildBrep(verts, tris, { merge = true, angleDeg = 0.5, distTol =
         loops.push(loop);
       }
     }
-    if (ok && loops.length) faceLoops.push({ comp: reg.comp, loops, normal: nrm[reg.members[0]] });
-    else for (const i of reg.members) faceLoops.push({ comp: reg.comp, loops: [T[i].slice()], normal: nrm[i] });
+    if (ok && loops.length) faceLoops.push({ comp: reg.comp, loops, normal: reg.n, plane: reg.members.length > 1 ? reg : null });
+    else for (const i of reg.members) { const n = norm(tn[i]); if (n) faceLoops.push({ comp: reg.comp, loops: [T[i].slice()], normal: n, plane: null }); }
   }
 
-  // 4. Sommets alignés sur une arête partagée par exactement deux faces
+  // 4. Recalage des sommets sur les plans fusionnés (moindres carrés, déplacement borné)
+  const vPlanes = new Map();
+  for (const f of faceLoops) if (f.plane) for (const l of f.loops) for (const v of l) { const s = vPlanes.get(v); s ? s.add(f.plane) : vPlanes.set(v, new Set([f.plane])); }
+  for (const [v, set] of vPlanes) {
+    const x0 = P(v), pl = [...set];
+    let x;
+    if (pl.length === 1) {
+      const { n, p } = pl[0]; const d = n[0] * (x0[0] - p[0]) + n[1] * (x0[1] - p[1]) + n[2] * (x0[2] - p[2]);
+      x = [x0[0] - d * n[0], x0[1] - d * n[1], x0[2] - d * n[2]];
+    } else {
+      const eps = 1e-6, M = [[eps, 0, 0], [0, eps, 0], [0, 0, eps]], b = [eps * x0[0], eps * x0[1], eps * x0[2]];
+      for (const { n, p } of pl) { const d = n[0] * p[0] + n[1] * p[1] + n[2] * p[2]; for (let r = 0; r < 3; r++) { b[r] += n[r] * d; for (let c = 0; c < 3; c++) M[r][c] += n[r] * n[c]; } }
+      x = solve3(M, b);
+    }
+    if (x && Math.hypot(x[0] - x0[0], x[1] - x0[1], x[2] - x0[2]) <= 3 * distTol) { verts[3 * v] = x[0]; verts[3 * v + 1] = x[1]; verts[3 * v + 2] = x[2]; }
+  }
+
+  // 5. Sommets alignés sur une arête partagée par exactement deux faces
   const vFaces = new Map();
   faceLoops.forEach((f, fi) => f.loops.forEach((l) => l.forEach((v) => { const s = vFaces.get(v); s ? s.add(fi) : vFaces.set(v, new Set([fi])); })));
   const straight = (a, v, b) => {
@@ -303,24 +363,32 @@ export function buildBrep(verts, tris, { merge = true, angleDeg = 0.5, distTol =
     const c = [w[1] * d[2] - w[2] * d[1], w[2] * d[0] - w[0] * d[2], w[0] * d[1] - w[1] * d[0]];
     return Math.hypot(...c) / L < lineTol;
   };
-  const okEverywhere = new Map(); // v → bool
+  const okEverywhere = new Map();
   for (const f of faceLoops) for (const l of f.loops) l.forEach((v, i) => {
     if (vFaces.get(v).size !== 2) { okEverywhere.set(v, false); return; }
     const s = straight(l[(i + l.length - 1) % l.length], v, l[(i + 1) % l.length]);
     okEverywhere.set(v, (okEverywhere.get(v) ?? true) && s);
   });
-  const removable = (v) => okEverywhere.get(v) === true && vFaces.get(v).size === 2;
+  const removable = (v) => okEverywhere.get(v) === true;
 
   const bodies = comps.map((c) => ({ faces: [], closed: c.closed }));
   let nFaces = 0;
   for (const f of faceLoops) {
-    let loops = f.loops.map((l) => { const r = l.filter((v) => !removable(v)); return r.length >= 3 ? r : l; });
-    // Contour extérieur = plus grande aire signée (positive selon la normale), les autres = trous
+    const loops = f.loops.map((l) => { const r = l.filter((v) => !removable(v)); return r.length >= 3 ? r : l; });
     const area = (l) => { const n = newell(verts, l); return n[0] * f.normal[0] + n[1] * f.normal[1] + n[2] * f.normal[2]; };
     loops.sort((a, b) => area(b) - area(a));
-    bodies[f.comp].faces.push({ outer: loops[0], holes: loops.slice(1) });
+    bodies[f.comp].faces.push({ outer: loops[0], holes: loops.slice(1), plane: f.plane ? { n: f.plane.n, p: f.plane.p } : null });
     nFaces++;
   }
   const out = bodies.filter((b) => b.faces.length);
-  return { bodies: out, stats: { triangles: nT, faces: nFaces, bodies: out.length, solids: out.filter((b) => b.closed).length } };
+  return { verts, bodies: out, stats: { triangles: nT, faces: nFaces, bodies: out.length, solids: out.filter((b) => b.closed).length } };
+}
+
+function solve3(M, b) {
+  const [a, c, e] = M;
+  const det = a[0] * (c[1] * e[2] - c[2] * e[1]) - a[1] * (c[0] * e[2] - c[2] * e[0]) + a[2] * (c[0] * e[1] - c[1] * e[0]);
+  if (Math.abs(det) < 1e-18) return null;
+  const rep = (k) => M.map((row, r) => row.map((x, cI) => (cI === k ? b[r] : x)));
+  const d3 = (m) => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  return [d3(rep(0)) / det, d3(rep(1)) / det, d3(rep(2)) / det];
 }
