@@ -1,0 +1,12 @@
+{
+  "name": "grab3d",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/convert.src.js --bundle --minify --format=iife --target=chrome110 --outfile=ext/convert.js"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "three": "0.187.0"
+  }
+}
